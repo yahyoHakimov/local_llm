@@ -1,65 +1,113 @@
-"""Speech to text on the Spark: Whisper on CPU behind an OpenAI-style endpoint.
+"""Speech to text: tinyasr on CPU behind an OpenAI-style endpoint.
 
     POST /v1/audio/transcriptions   (multipart: file, optional language)
     GET  /health
 
-Runs on CPU because the GPU's memory is taken by the chat model: on the
-Spark's shared memory a second CUDA process could not even start
-(2026-12-14). Started in a container from the image the chat model already
-uses, which has torch, transformers and ffmpeg in it.
+tinyasr (https://github.com/dkaraush/tinyasr, GPL-3.0) is a Rust library that
+runs small Zipformer models. Its Uzbek model is 33 MB and wrote down a
+7-second voice message in 0.05 seconds on 4 cores, with the same words as the
+Whisper medium model this server ran before, which needed 9 seconds on 16
+(2026-12-14, four recordings).
 
-The model is Kotib/uzbek_stt_v1, Whisper medium tuned on Uzbek. Plain
-whisper-large-v3-turbo, tried first (2026-12-14), does not know Uzbek: on a
-real voice message it scored the language uz 0.0 / ru 0.47 / en 0.53 and wrote
-"Salam, no lablan banshe, you can see the next day of the day." for "salom.
-nimalar bilan bandsiz? sizda qanday mahsulotlar bor? ayta olasizmi?".
+The library is built once as a shared object and loaded here:
 
-The language is STT_LANGUAGE unless the request names one. Set it to "" to
-let the model choose among LANGUAGES by its own scores, which only makes
-sense for a model that knows all of them.
+    cargo rustc --release --features c-api --crate-type cdylib
+
+    TINYASR_LIB      the built libtinyasr.so
+    TINYASR_MODELS   the folder with <model>.tzf.gz and silero_vad.onnx.gz
+    STT_MODEL        the model file's name without .tzf.gz
+    STT_LANGUAGE     the model's own language codes, comma-separated. With
+                     several the pass runs in each and the surest wins.
+
+The Uzbek model writes Latin, Cyrillic or Latin with Russian words. Left to
+choose it wrote two of four Uzbek recordings in Cyrillic, so the default names
+the two Latin ones.
 """
 
+import ctypes
+import gzip
 import io
+import json
 import os
 import time
+from ctypes import POINTER, c_char_p, c_float, c_size_t, c_uint32, c_void_p
+from pathlib import Path
 
 import librosa
-import torch
+import numpy as np
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
-from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-MODEL = os.getenv("STT_MODEL", "Kotib/uzbek_stt_v1")
-DEFAULT_LANGUAGE = os.getenv("STT_LANGUAGE", "uz")
+LIB = os.getenv("TINYASR_LIB", "/app/libtinyasr.so")
+MODELS = Path(os.getenv("TINYASR_MODELS", "/app/models"))
+MODEL = os.getenv("STT_MODEL", "uz")
+DEFAULT_LANGUAGE = os.getenv("STT_LANGUAGE", "uz-Latn,uz-Latin-Russian")
 API_KEY = os.getenv("STT_API_KEY", "")
-LANGUAGES = ("uz", "ru", "en")
+THREADS = int(os.getenv("STT_THREADS", "4"))
 SAMPLE_RATE = 16_000
-CHUNK_SECONDS = 30  # Whisper's window
+# Letters the Uzbek model sometimes borrows from Turkish: "tuşdim" for "tushdim",
+# "qança" for "qancha".
+FOREIGN_LETTERS = str.maketrans({"ş": "sh", "Ş": "Sh", "ç": "ch", "Ç": "Ch"})
 
-torch.set_num_threads(int(os.getenv("STT_THREADS", "16")))
-processor = WhisperProcessor.from_pretrained(MODEL)
-model = WhisperForConditionalGeneration.from_pretrained(MODEL, torch_dtype=torch.float32).eval()
-LANGUAGE_TOKENS = {
-    code: processor.tokenizer.convert_tokens_to_ids(f"<|{code}|>") for code in LANGUAGES
-}
+lib = ctypes.CDLL(LIB)
+lib.tinyasr_load.restype = c_void_p
+lib.tinyasr_load.argtypes = [c_char_p, c_size_t, c_char_p, c_size_t, c_char_p, c_size_t]
+lib.tinyasr_set_threads.argtypes = [c_void_p, c_uint32]
+lib.tinyasr_lang_count.restype = c_uint32
+lib.tinyasr_lang_count.argtypes = [c_void_p]
+lib.tinyasr_lang.restype = c_char_p
+lib.tinyasr_lang.argtypes = [c_void_p, c_uint32]
+lib.tinyasr_file_new.restype = c_void_p
+lib.tinyasr_file_new.argtypes = [c_void_p, POINTER(c_float), c_size_t, c_char_p, c_uint32]
+lib.tinyasr_file_next.restype = c_char_p
+lib.tinyasr_file_next.argtypes = [c_void_p]
+lib.tinyasr_file_lang.restype = c_char_p
+lib.tinyasr_file_lang.argtypes = [c_void_p]
+lib.tinyasr_file_free.argtypes = [c_void_p]
+
+
+def load_models() -> int:
+    recognizer = gzip.decompress((MODELS / f"{MODEL}.tzf.gz").read_bytes())
+    voice_detector = gzip.decompress((MODELS / "silero_vad.onnx.gz").read_bytes())
+    reason = ctypes.create_string_buffer(512)
+    loaded = lib.tinyasr_load(
+        recognizer, len(recognizer), voice_detector, len(voice_detector), reason, len(reason)
+    )
+    if not loaded:
+        raise RuntimeError(f"tinyasr could not load {MODEL}: {reason.value.decode()}")
+    lib.tinyasr_set_threads(loaded, THREADS)
+    return loaded
+
+
+# One set of models serves every request; each request reads its own file object.
+models = load_models()
+LANGUAGES = [lib.tinyasr_lang(models, i).decode() for i in range(lib.tinyasr_lang_count(models))]
 
 app = FastAPI()
 
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "model": MODEL}
+    return {"status": "ok", "model": f"tinyasr/{MODEL}", "languages": LANGUAGES}
 
 
-def language_scores(features: torch.Tensor) -> dict[str, float]:
-    """How likely each of LANGUAGES is, as shares that add up to 1."""
-    start = torch.tensor([[model.generation_config.decoder_start_token_id]])
-    logits = model(features, decoder_input_ids=start).logits[0, -1]
-    shares = torch.softmax(logits[list(LANGUAGE_TOKENS.values())], dim=0)
-    return {code: round(share.item(), 3) for code, share in zip(LANGUAGE_TOKENS, shares)}
+def recognize(audio: np.ndarray, languages: str) -> tuple[str, str]:
+    """The words in 16 kHz mono sound, and the language code they were written in."""
+    samples = np.ascontiguousarray(audio, dtype=np.float32)
+    recording = lib.tinyasr_file_new(
+        models, samples.ctypes.data_as(POINTER(c_float)), len(samples), languages.encode(), 0
+    )
+    try:
+        words = []
+        # A long recording comes back piece by piece, a silent one as no piece at all.
+        while (piece := lib.tinyasr_file_next(recording)) is not None:
+            words.extend(word["text"] for word in json.loads(piece))
+        language = (lib.tinyasr_file_lang(recording) or b"").decode()
+    finally:
+        lib.tinyasr_file_free(recording)
+    return " ".join(words).translate(FOREIGN_LETTERS).strip(), language
 
 
 @app.post("/v1/audio/transcriptions")
-@torch.inference_mode()
 def transcribe(
     file: UploadFile = File(...),
     language: str = Form(""),
@@ -74,26 +122,13 @@ def transcribe(
     except Exception as error:
         raise HTTPException(status_code=400, detail=f"cannot read audio: {error}") from error
 
-    step = CHUNK_SECONDS * SAMPLE_RATE
-    texts = []
-    scores: dict[str, float] = {}
-    for offset in range(0, max(len(audio), 1), step):
-        features = processor(
-            audio[offset : offset + step], sampling_rate=SAMPLE_RATE, return_tensors="pt"
-        ).input_features
-        if language not in LANGUAGES:
-            language = DEFAULT_LANGUAGE
-        if language not in LANGUAGES:
-            # A second pass through the encoder, so only when nobody named a language.
-            scores = language_scores(features)
-            language = max(scores, key=scores.get)
-        ids = model.generate(features, language=language, task="transcribe", max_new_tokens=440)
-        texts.append(processor.batch_decode(ids, skip_special_tokens=True)[0].strip())
-
+    # A code the model lacks is ignored by the library, which would then choose
+    # among all of them, Cyrillic included.
+    asked = [code for code in language.split(",") if code in LANGUAGES]
+    text, written_in = recognize(audio, ",".join(asked) or DEFAULT_LANGUAGE)
     return {
-        "text": " ".join(part for part in texts if part),
-        "language": language,
-        "language_scores": scores,
+        "text": text,
+        "language": written_in,
         "duration": round(len(audio) / SAMPLE_RATE, 2),
         "processing_seconds": round(time.perf_counter() - started, 2),
     }

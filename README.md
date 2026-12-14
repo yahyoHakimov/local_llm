@@ -12,6 +12,8 @@ cloud one for customer chat, and at what speed?
   looks at a few frames, and both become one line of text,
   `[Video: what it shows. Said in the video: "..."]`, that the reply is
   drafted from.
+- Photos are shown to the model, which describes them as `[Photo: ...]`.
+  A GIF is handled as a video, a picture sent as a file as a photo.
 - Every reply is one trace in [LangSmith](https://smith.langchain.com): the
   full prompt, the answer, the time it took and the tokens in and out.
 
@@ -73,7 +75,8 @@ chat=123 time=4.0s tokens_in=6760 tokens_out=51
 chat=123 voice=8s stt=8.0s language=uz heard='assalomu alaykum. ...'
 ```
 
-Voice messages and videos are saved in `data/voices/` and `data/videos/` next to what
+Voice messages, videos and photos are saved in `data/voices/`, `data/videos/`
+and `data/photos/` next to what
 was made of them, so the same files can be run through another model and
 compared.
 
@@ -82,28 +85,44 @@ over 20 MB is not watched at all: Telegram does not hand such a file to a bot.
 
 ## The speech server
 
-`stt/server.py` is a small FastAPI app that serves a Whisper model on CPU
-behind an OpenAI-style endpoint:
+`stt/server.py` is a small FastAPI app that runs
+[tinyasr](https://github.com/dkaraush/tinyasr) on CPU behind an OpenAI-style
+endpoint:
 
 ```
 POST /v1/audio/transcriptions   multipart: file, optional language
 GET  /health
 ```
 
-Run it on the machine that has the model server, in any environment with
-`torch`, `transformers`, `librosa`, `fastapi`, `uvicorn`, `python-multipart`
+tinyasr is a Rust library with small speech models, 33 MB for Uzbek. It is
+licensed GPL-3.0, models included: read its terms before you ship it in a
+product. Build it once as a shared library and take the model files from its
+repository:
+
+```bash
+git clone https://github.com/dkaraush/tinyasr.git
+cd tinyasr
+RUSTFLAGS="-C target-cpu=native" cargo rustc --release --features c-api --crate-type cdylib
+# target/release/libtinyasr.so, models/uz.tzf.gz, models/silero_vad.onnx.gz
+```
+
+Then run the server on the machine that has the model server, in any
+environment with `librosa`, `numpy`, `fastapi`, `uvicorn`, `python-multipart`
 and `ffmpeg`:
 
 ```bash
-STT_API_KEY=choose-a-key uvicorn --app-dir stt server:app --host 0.0.0.0 --port 8001
+TINYASR_LIB=/path/libtinyasr.so TINYASR_MODELS=/path/models STT_API_KEY=choose-a-key \
+  uvicorn --app-dir stt server:app --host 0.0.0.0 --port 8001
 ```
 
 | Setting | Default | What it is |
 | --- | --- | --- |
-| `STT_MODEL` | `Kotib/uzbek_stt_v1` | Any Whisper model on Hugging Face |
-| `STT_LANGUAGE` | `uz` | The language to transcribe in; empty lets the model choose among `uz`, `ru`, `en` |
+| `TINYASR_LIB` | `/app/libtinyasr.so` | The built library |
+| `TINYASR_MODELS` | `/app/models` | The folder with the `.tzf.gz` model and `silero_vad.onnx.gz` |
+| `STT_MODEL` | `uz` | The model file's name without `.tzf.gz` |
+| `STT_LANGUAGE` | `uz-Latn,uz-Latin-Russian` | The model's language codes (`GET /health` lists them) |
 | `STT_API_KEY` | empty | When set, requests must send it as a Bearer token |
-| `STT_THREADS` | `16` | CPU threads |
+| `STT_THREADS` | `4` | CPU threads for one request |
 
 ## What we found
 
@@ -111,12 +130,13 @@ Measured on an NVIDIA DGX Spark with `google/gemma-4-26B-A4B-it` served by
 vLLM. A handful of messages, not a benchmark.
 
 - **Text replies:** 2 to 6 seconds for a prompt of about 7 000 tokens.
-- **Uzbek speech:** plain `whisper-large-v3-turbo` does not know Uzbek. It
-  heard an 8-second Uzbek voice message as English nonsense. A Whisper medium
-  model tuned on Uzbek (`Kotib/uzbek_stt_v1`) transcribed the same recording
-  correctly.
-- **Speech on CPU:** about 8 seconds for an 8-second voice message. The GPU
-  was full with the chat model.
+- **Uzbek speech, Whisper:** plain `whisper-large-v3-turbo` does not know
+  Uzbek: it heard an 8-second Uzbek voice message as English nonsense. A
+  Whisper medium model tuned on Uzbek (`Kotib/uzbek_stt_v1`) got the words
+  right but was slower than the speech itself on CPU: 9 seconds for 7.
+- **Uzbek speech, tinyasr:** the same words on four recordings, in 0.06 to
+  0.9 seconds each, and 16 requests at once all answered within 0.5 seconds.
+  Russian and noisy speech were not tried.
 - **Images:** the same Gemma model reads pictures without a separate model: a
   test image with a product name and a price was described correctly in
   5.4 seconds.
@@ -129,7 +149,8 @@ vLLM. A handful of messages, not a benchmark.
 | `bot/telegram.py` | The Telegram side: text, voice and video handlers |
 | `bot/llm.py` | The model: the prompt, each chat's history, the reply |
 | `bot/media/audio.py` | Sound to text, through the speech server |
-| `bot/media/image.py` | Frames to text, through the model |
+| `bot/media/image.py` | A photo or a video's frames to text, through the model |
+| `bot/media/ffmpeg.py` | Runs ffmpeg as its own process |
 | `bot/media/video.py` | A video to one line: ffmpeg, then sound and frames at once |
 | `bot/config.py` | Settings read from `.env` |
 | `stt/server.py` | The speech-to-text server |

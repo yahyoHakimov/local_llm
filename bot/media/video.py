@@ -22,13 +22,13 @@ from pathlib import Path
 
 from langsmith import traceable
 
+from bot.media import ffmpeg
 from bot.media.audio import transcribe
 from bot.media.image import describe_frames
 
 logger = logging.getLogger("local_llm")
 
-# Only this much of a video is watched and listened to: the speech model needs
-# about a second of work for each second of sound.
+# Only this much of a video is watched and listened to.
 WATCH_SECONDS = 60
 # One frame for about every three seconds, within these bounds.
 MIN_FRAMES = 2
@@ -39,7 +39,6 @@ FRAME_PIXELS = 768
 # Quieter than this is silence. The speech model invents words for silence, so
 # it is not asked.
 SILENCE_DB = -50.0
-FFMPEG_TIMEOUT_SECONDS = 60
 
 _MEAN_VOLUME_RE = re.compile(r"mean_volume:\s*(-?[\d.]+|-inf) dB")
 
@@ -58,23 +57,9 @@ class VideoText:
         return asdict(self)
 
 
-async def _run(*command: str) -> tuple[str, str]:
-    process = await asyncio.create_subprocess_exec(
-        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    try:
-        out, err = await asyncio.wait_for(process.communicate(), FFMPEG_TIMEOUT_SECONDS)
-    except TimeoutError:
-        process.kill()
-        raise
-    if process.returncode:
-        raise RuntimeError(f"{command[0]} failed: {err.decode(errors='replace')[-300:]}")
-    return out.decode(errors="replace"), err.decode(errors="replace")
-
-
 async def _probe(path: Path) -> tuple[float, bool]:
     """The video's length in seconds and whether it has a sound track."""
-    out, _ = await _run(
+    out, _ = await ffmpeg.run(
         "ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type",
         "-of", "json", str(path),
     )  # fmt: skip
@@ -88,7 +73,7 @@ async def _probe(path: Path) -> tuple[float, bool]:
 async def _sound(path: Path, folder: Path) -> bytes | None:
     """The sound track as ogg, or None when it is silent."""
     target = folder / "sound.ogg"
-    _, err = await _run(
+    _, err = await ffmpeg.run(
         "ffmpeg", "-nostdin", "-y", "-i", str(path), "-t", str(WATCH_SECONDS), "-vn",
         "-af", "volumedetect", "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k",
         str(target),
@@ -102,11 +87,8 @@ async def _sound(path: Path, folder: Path) -> bytes | None:
 async def _frames(path: Path, folder: Path, watched: float) -> list[bytes]:
     """Frames spread evenly over the watched part, as JPEG."""
     count = max(MIN_FRAMES, min(MAX_FRAMES, math.ceil(watched / SECONDS_PER_FRAME)))
-    size = FRAME_PIXELS
-    scale = (
-        f"scale=w='if(gt(iw,ih),min({size},iw),-2)':h='if(gt(iw,ih),-2,min({size},ih))'"
-    )
-    await _run(
+    scale = ffmpeg.fit(FRAME_PIXELS)
+    await ffmpeg.run(
         "ffmpeg", "-nostdin", "-y", "-i", str(path), "-t", str(WATCH_SECONDS), "-an",
         "-vf", f"fps={count}/{max(watched, 1):.3f},{scale}", "-frames:v", str(count),
         "-q:v", "4", str(folder / "frame_%02d.jpg"),

@@ -15,6 +15,21 @@ from prompts.prompt import ACCOUNT_CONTEXT, DM_NO_POST_HINT, DM_SYSTEM_PROMPT
 # The temperature the replies are written at.
 TEMPERATURE = 0.7
 TIMEOUT_SECONDS = 120
+# The longest reply, in tokens. Without a limit the model once wrote for two
+# minutes without stopping (2026-12-14), and the customer got nothing.
+REPLY_MAX_TOKENS = 600
+# The model sometimes ends a reply by repeating a separator with nothing between,
+# "· · · · ·", until the limit. Generation stops at the first such run.
+SEPARATOR_RUN = "· · · ·"
+# The model took a voice message it could read for one it could not, whenever
+# the words were not about a product, and answered "I could not open it". With
+# this rule two of three such messages got a real answer (2026-12-14).
+VOICE_RULE = (
+    'Additional instructions: A line `[Voice message, transcribed: "..."]` with words inside '
+    "the quotes WAS opened and transcribed successfully: answer those words exactly as if the "
+    "customer had typed them, whatever they are about. Say you could not open a voice message "
+    "only for the line `[Voice message — it could not be transcribed]`."
+)
 # Earlier messages kept per chat, in memory only: a restart forgets them.
 HISTORY_MESSAGES = 20
 
@@ -33,12 +48,13 @@ class Reply:
     tokens_out: int | str
 
 
-def chat_model(temperature: float) -> ChatOpenAI:
+def chat_model(temperature: float, max_tokens: int = REPLY_MAX_TOKENS) -> ChatOpenAI:
     return ChatOpenAI(
         base_url=config.LLM_BASE_URL,
         model=config.LLM_MODEL,
         api_key=config.LLM_API_KEY,
         temperature=temperature,
+        max_tokens=max_tokens,
         timeout=TIMEOUT_SECONDS,
         max_retries=0,
     )
@@ -47,7 +63,8 @@ def chat_model(temperature: float) -> ChatOpenAI:
 def plain_text(reply: str) -> str:
     reply = _EMPHASIS_RE.sub(r"\2", reply)
     reply = _INLINE_CODE_RE.sub(r"\1", reply)
-    return _HEADING_RE.sub("", reply).strip()
+    # What is left of a separator run cut short by the stop rule.
+    return _HEADING_RE.sub("", reply).strip().rstrip("· ")
 
 
 def _build_chain():
@@ -61,7 +78,7 @@ def _build_chain():
         # The slots, filled for a chat with no post to offer, no phone to ask
         # for and nothing known about the customer.
         context=f"Business context: Account context:\n{ACCOUNT_CONTEXT}",
-        prompt="",
+        prompt=VOICE_RULE,
         forward_hint=DM_NO_POST_HINT,
         phone_hint="",
         customer_hint="",
@@ -69,7 +86,8 @@ def _build_chain():
         max_length_hint="",
         live_data_rules="",
     )
-    return (prompt | chat_model(TEMPERATURE)).with_config(run_name="dm_reply")
+    model = chat_model(TEMPERATURE).bind(stop=[SEPARATOR_RUN])
+    return (prompt | model).with_config(run_name="dm_reply")
 
 
 _chain = _build_chain()

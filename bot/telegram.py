@@ -9,9 +9,11 @@ The model reads text only, so media is put into words first:
     voice   the speech server writes down what was said (bot/media/audio.py)
     video   ffmpeg splits it; the speech server hears the sound and the
             model looks at a few frames (bot/media/video.py)
+    photo   the model looks at it and says what it shows (bot/media/image.py)
+    sticker its emoji stands for it; the picture itself is not looked at
 
 and reaches the model as one line: [Voice message, transcribed: "..."],
-[Video: ...].
+[Video: ...], [Photo: ...], [Sticker: 😀].
 
 The model is in bot/llm.py.
 
@@ -25,6 +27,7 @@ import io
 import json
 import logging
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -42,6 +45,7 @@ from telegram.ext import (
 
 from bot import llm
 from bot.media.audio import transcribe, voice_line
+from bot.media.image import photo_to_text
 from bot.media.video import WATCH_SECONDS, video_to_text
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
@@ -51,8 +55,7 @@ logger = logging.getLogger("local_llm")
 TELEGRAM_MAX_CHARS = 4096
 # Telegram hands a bot no file larger than this.
 TELEGRAM_MAX_BYTES = 20 * 1024 * 1024
-# Longer voice messages are refused: the speech model runs on CPU, about a
-# second of work for every second of sound.
+# Longer voice messages are refused.
 VOICE_MAX_SECONDS = 120
 # Send what was heard and seen into the chat before the reply. For testing
 # only: a real product never shows the customer this.
@@ -62,6 +65,7 @@ SHOW_TRANSCRIPT = True
 DATA_DIR = Path(__file__).parent.parent / "data"
 VOICES_DIR = DATA_DIR / "voices"
 VIDEOS_DIR = DATA_DIR / "videos"
+PHOTOS_DIR = DATA_DIR / "photos"
 
 
 def keep(folder: Path, suffix: str, media: bytes, result: dict) -> None:
@@ -170,7 +174,9 @@ async def answer_video_traced(update, context, video: bytes, caption: str) -> st
 
 
 async def answer_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    video = update.message.video or update.message.video_note
+    # An animation is a GIF, which Telegram keeps as a video without sound.
+    message = update.message
+    video = message.video or message.video_note or message.animation or message.document
     caption = update.message.caption or ""
     if (video.file_size or 0) > TELEGRAM_MAX_BYTES:
         # Telegram will not give the file, so the model is told it was not watched.
@@ -186,12 +192,55 @@ async def answer_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(f"Videoni o'qib bo'lmadi: {type(error).__name__}")
 
 
+@traceable(name="photo_message", process_inputs=lambda inputs: {"caption": inputs["caption"]})
+async def answer_photo_traced(update, context, image: bytes, caption: str) -> str:
+    """One trace for a photo: looking at it, then the reply."""
+    started = time.perf_counter()
+    line = await photo_to_text(image)
+    seconds = round(time.perf_counter() - started, 1)
+    logger.info("chat=%s photo look=%ss line=%r", update.effective_chat.id, seconds, line)
+    keep(PHOTOS_DIR, ".jpg", image, {"line": line, "seconds": seconds})
+    if SHOW_TRANSCRIPT:
+        await update.message.reply_text(f"👁 {line}\n⏱ {seconds}s")
+    content = f"{line}\n{caption}" if caption else line
+    await reply_to(update, context, content)
+    return content
+
+
+async def answer_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # A photo comes in several sizes, the largest last; sent as a file it is a document.
+    photo = update.message.photo[-1] if update.message.photo else update.message.document
+    caption = update.message.caption or ""
+    await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
+    try:
+        if (photo.file_size or 0) > TELEGRAM_MAX_BYTES:
+            raise ValueError("the file is over Telegram's limit for bots")
+        image = await download(photo)
+        await answer_photo_traced(update, context, image, caption, langsmith_extra=thread(update))
+    except Exception:
+        logger.exception("chat=%s the photo failed", update.effective_chat.id)
+        await reply_to(update, context, f"[Photo]\n{caption}" if caption else "[Photo]")
+
+
+async def answer_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Every sticker names the emoji it stands for, which says enough of the mood.
+    emoji = update.message.sticker.emoji
+    await reply_to(update, context, f"[Sticker: {emoji}]" if emoji else "[Sticker]")
+
+
 def main() -> None:
     app = Application.builder().token(config.setting("TELEGRAM_BOT_TOKEN")).build()
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, answer))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, answer_voice))
-    app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE, answer_video))
+    app.add_handler(
+        MessageHandler(
+            filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION | filters.Document.VIDEO,
+            answer_video,
+        )
+    )
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, answer_photo))
+    app.add_handler(MessageHandler(filters.Sticker.ALL, answer_sticker))
     logger.info(
         "bot started, model=%s, tracing=%s, video: first %ss",
         config.LLM_MODEL, os.getenv("LANGSMITH_TRACING"), WATCH_SECONDS,
