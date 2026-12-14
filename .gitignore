@@ -1,6 +1,7 @@
 .env
 .venv/
 __pycache__/
-voices/
-# Your real prompt and business details: see prompt.example.py.
-prompt.py
+# Voice messages and videos the bot was sent.
+data/
+# Your real prompt and business details: see prompts/prompt.example.py.
+prompts/prompt.py

@@ -7,20 +7,26 @@ cloud one for customer chat, and at what speed?
 - Text messages go to the local model with a system prompt and a description
   of the business.
 - Voice messages are first turned into text by a small speech server
-  (`stt_server.py`), then answered the same way.
+  (`stt/server.py`), then answered the same way.
+- Videos are split with ffmpeg: the speech server hears the sound, the model
+  looks at a few frames, and both become one line of text,
+  `[Video: what it shows. Said in the video: "..."]`, that the reply is
+  drafted from.
 - Every reply is one trace in [LangSmith](https://smith.langchain.com): the
   full prompt, the answer, the time it took and the tokens in and out.
 
 ```
 Telegram ──> main.py ──> local LLM (any OpenAI-compatible server)
                 │
-                ├──> stt_server.py (voice → text)
+                ├──> stt/server.py (voice and a video's sound → text)
+                ├──> local LLM again (a video's frames → text)
                 └──> LangSmith (traces)
 ```
 
 ## What you need
 
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/)
+- `ffmpeg`, for videos
 - A model behind an OpenAI-compatible endpoint: vLLM, Ollama or llama.cpp
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 - A LangSmith API key (optional: set `LANGSMITH_TRACING=false` to go without)
@@ -33,7 +39,7 @@ cd local_llm
 uv sync
 
 cp .env.example .env              # addresses, model name, keys
-cp prompt.example.py prompt.py    # the prompt and your business's details
+cp prompts/prompt.example.py prompts/prompt.py    # the prompt and your business's details
 ```
 
 Fill in `.env`:
@@ -48,7 +54,7 @@ Fill in `.env`:
 | `STT_BASE_URL` | The speech server's address, ending in `/v1` |
 | `STT_API_KEY` | The speech server's key; `LLM_API_KEY` is used when it is empty |
 
-`.env` and `prompt.py` are in `.gitignore`: keys and business details stay on
+`.env` and `prompts/prompt.py` are in `.gitignore`: keys and business details stay on
 your machine. With tracing on, every prompt and reply is sent to LangSmith.
 
 ## Run
@@ -67,12 +73,16 @@ chat=123 time=4.0s tokens_in=6760 tokens_out=51
 chat=123 voice=8s stt=8.0s language=uz heard='assalomu alaykum. ...'
 ```
 
-Voice messages are saved in `voices/` next to what was heard in them, so the
-same recordings can be run through another speech model and compared.
+Voice messages and videos are saved in `data/voices/` and `data/videos/` next to what
+was made of them, so the same files can be run through another model and
+compared.
+
+Only the first 60 seconds of a video are watched, as up to 8 frames. A video
+over 20 MB is not watched at all: Telegram does not hand such a file to a bot.
 
 ## The speech server
 
-`stt_server.py` is a small FastAPI app that serves a Whisper model on CPU
+`stt/server.py` is a small FastAPI app that serves a Whisper model on CPU
 behind an OpenAI-style endpoint:
 
 ```
@@ -85,7 +95,7 @@ Run it on the machine that has the model server, in any environment with
 and `ffmpeg`:
 
 ```bash
-STT_API_KEY=choose-a-key uvicorn stt_server:app --host 0.0.0.0 --port 8001
+STT_API_KEY=choose-a-key uvicorn --app-dir stt server:app --host 0.0.0.0 --port 8001
 ```
 
 | Setting | Default | What it is |
@@ -115,7 +125,13 @@ vLLM. A handful of messages, not a benchmark.
 
 | File | What it does |
 | --- | --- |
-| `main.py` | The bot: text and voice handlers, the model call, tracing |
-| `stt_server.py` | The speech-to-text server |
-| `prompt.example.py` | A sample prompt and an invented shop, to copy to `prompt.py` |
+| `main.py` | The entry point: `uv run main.py` |
+| `bot/telegram.py` | The Telegram side: text, voice and video handlers |
+| `bot/llm.py` | The model: the prompt, each chat's history, the reply |
+| `bot/media/audio.py` | Sound to text, through the speech server |
+| `bot/media/image.py` | Frames to text, through the model |
+| `bot/media/video.py` | A video to one line: ffmpeg, then sound and frames at once |
+| `bot/config.py` | Settings read from `.env` |
+| `stt/server.py` | The speech-to-text server |
+| `prompts/prompt.example.py` | A sample prompt and an invented shop, to copy to `prompts/prompt.py` |
 | `.env.example` | The settings, to copy to `.env` |

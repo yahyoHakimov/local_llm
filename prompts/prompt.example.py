@@ -1,18 +1,18 @@
-"""A sample prompt. Copy it to prompt.py and write your own:
+"""A sample prompt. Copy it and write your own:
 
-    cp prompt.example.py prompt.py
+    cp prompts/prompt.example.py prompts/prompt.py
 
-prompt.py is in .gitignore, so your real prompt and your business's details
+prompts/prompt.py is in .gitignore, so your real prompt and your business's details
 stay on your machine.
 
-main.py reads three names from prompt.py:
+The bot (bot/llm.py) reads three names from it:
 
 DM_SYSTEM_PROMPT   the system message. Its slots are filled with str.format(),
                    so a literal brace in the text is written {{ or }}.
 DM_NO_POST_HINT    what goes into the {forward_hint} slot.
 ACCOUNT_CONTEXT    what the business is and how it wants its customers answered.
 
-The slots of DM_SYSTEM_PROMPT, and what main.py puts in each:
+The slots of DM_SYSTEM_PROMPT, and what the bot puts in each:
 
     context           "Business context: Account context:\n" + ACCOUNT_CONTEXT
     prompt            "" (extra instructions for one run)
